@@ -1,0 +1,117 @@
+diff -ru a/include/System.h b/include/System.h
+--- a/include/System.h	2026-12-17 08:47:34.152999487 +0100
++++ b/include/System.h	2026-12-17 08:47:43.498066387 +0100
+@@ -107,6 +107,9 @@
+     // See format details at: http://vision.in.tum.de/data/datasets/rgbd-dataset
+     void SaveKeyFrameTrajectoryTUM(const string &filename);
+ 
++    // [osrr] read-only access to the map, used by docker/demo/eao_demo.cc to report objects.
++    Map* GetMap() const { return mpMap; }
++
+     // Save camera trajectory in the KITTI dataset format.
+     // Call first Shutdown()
+     // See format details at: http://www.cvlibs.net/datasets/kitti/eval_odometry.php
+diff -ru a/src/LocalMapping.cc b/src/LocalMapping.cc
+--- a/src/LocalMapping.cc	2026-12-17 09:34:21.802218156 +0100
++++ b/src/LocalMapping.cc	2026-12-17 09:34:21.804218243 +0100
+@@ -772,6 +772,9 @@
+ void LocalMapping::UpdateObject()
+ {
+     unique_lock<mutex> lock(mMutexObject);
++    // [osrr] Tracking edits the objects (mReObj, ...) while holding mMutexMapUpdate: take it
++    // here too, otherwise this thread iterates maps that Tracking modifies and crashes.
++    unique_lock<mutex> lockMapUpdate(mpMap->mMutexMapUpdate);
+ 
+     const vector<Object_Map*> &vObjs = mpMap->GetObjects();
+ 
+@@ -799,6 +802,9 @@
+ void LocalMapping::MergePotentialAssObjs()
+ {
+     unique_lock<mutex> lock(mMutexObject);
++    // [osrr] Tracking edits the objects (mReObj, ...) while holding mMutexMapUpdate: take it
++    // here too, otherwise this thread iterates maps that Tracking modifies and crashes.
++    unique_lock<mutex> lockMapUpdate(mpMap->mMutexMapUpdate);
+ 
+     const vector<Object_Map*> &vObjs = mpMap->GetObjects();
+ 
+@@ -828,6 +834,9 @@
+ void LocalMapping::WhetherOverlapObject()
+ {
+     unique_lock<mutex> lock(mMutexObject);
++    // [osrr] Tracking edits the objects (mReObj, ...) while holding mMutexMapUpdate: take it
++    // here too, otherwise this thread iterates maps that Tracking modifies and crashes.
++    unique_lock<mutex> lockMapUpdate(mpMap->mMutexMapUpdate);
+ 
+     const vector<Object_Map*> &vObjs = mpMap->GetObjects();
+ 
+diff -ru a/src/ProbabilityMapping.cc b/src/ProbabilityMapping.cc
+--- a/src/ProbabilityMapping.cc	2026-12-17 09:46:27.445723196 +0100
++++ b/src/ProbabilityMapping.cc	2026-12-17 09:50:00.094903720 +0100
+@@ -25,6 +25,7 @@
+  * =====================================================================================
+  */
+ 
++#include <cstdlib>   // [osrr] getenv
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <cmath>
+@@ -256,7 +257,10 @@
+     SaveSemiDensePoints();
+ 
+     // 
+-    mLineDetector.RunLine3Dpp(vpKFs);
++    // [osrr] Line3D++ aborts with heap corruption in this build (double free in L3DPP::Line3D::get3DlineFromCluster);
++    // EAO_SKIP_LINE3DPP=1 skips this post-processing step (the 3D line map), objects are unaffected.
++    if (!std::getenv("EAO_SKIP_LINE3DPP"))
++        mLineDetector.RunLine3Dpp(vpKFs);
+     // 
+     mLineDetector.LineFittingEDLinesOffline(vpKFs);
+ 
+@@ -294,7 +298,8 @@
+     // save model.
+     // WriteModel();
+ 
+-    mLineDetector.Summary();
++    if (!std::getenv("EAO_SKIP_LINE3DPP"))   // [osrr] Summary() reads the Line3D++ timings
++        mLineDetector.Summary();
+ 
+     mbFinished = true;
+ }
+diff -ru a/src/System.cc b/src/System.cc
+--- a/src/System.cc	2026-12-17 08:47:34.148999458 +0100
++++ b/src/System.cc	2026-12-17 08:47:43.494066358 +0100
+@@ -315,7 +315,7 @@
+ {
+     mpLocalMapper->RequestFinish();
+     mpLoopCloser->RequestFinish();
+-    //mpViewer->RequestFinish();
++    mpViewer->RequestFinish();   // [osrr] let Shutdown() return when the viewer runs
+     mpSemiDenseMapping->RequestFinish();
+ 
+     // Wait until all thread have effectively stopped
+diff -ru a/src/Tracking.cc b/src/Tracking.cc
+--- a/src/Tracking.cc	2026-12-17 09:53:01.815133241 +0100
++++ b/src/Tracking.cc	2026-12-17 09:53:01.826133429 +0100
+@@ -511,12 +511,21 @@
+     Eigen::MatrixXd truth_frame_poses(1, 8); // camera pose Eigen format.
+     cv::Mat cam_pose_mat;                    // camera pose Mat format.
+ 
++    // [osrr] The pose is looked up by the timestamp truncated to 1/100 s; frames without such a
++    // ground-truth row got an all-zero CV_8U pose, and if that frame became the initial frame
++    // the ground-plane alignment aborted in cv::gemm (e.g. Full mode, first frames precede the
++    // ground truth). Fall back to the ground-truth row nearest in time.
++    const vector<double>* pNearestGt = nullptr;
++    for (auto &r : mGroundtruth_mat)
++        if (!r.empty() && (!pNearestGt || std::fabs(r[0] - timestamp) < std::fabs((*pNearestGt)[0] - timestamp)))
++            pNearestGt = &r;
++
+     for (auto &row : mGroundtruth_mat)
+     {
+         string row_string = to_string(row[0]);
+         string row_short_string = row_string.substr(0, row_string.length() - 4);
+ 
+-        if (row_short_string == timestamp_short_string)
++        if ((row_short_string == timestamp_short_string) || (&row == pNearestGt))
+         {
+             // vector --> Eigen.
+             for (int i = 0; i < (int)row.size(); i++)
